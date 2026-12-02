@@ -228,7 +228,7 @@ export default function Home() {
                     วิชาบังคับพื้นฐาน <span className="title-sub">(เกรดเฉลี่ยกลุ่มไม่ต่ำกว่า 2.5)</span> :
                   </h4>
                   <p className="curriculum-courses">
-                    คพ.100, คพ.111,(คพ.213 หรือ 216), คพ.251, คพ.264
+                    คพ.101, คพ.102, คพ.111,(คพ.213 หรือ 216), คพ.251, คพ.264
                   </p>
                 </div>
 
@@ -264,7 +264,7 @@ export default function Home() {
                 <div className="curriculum-group">
                   <h4 className="curriculum-group-title">วิชาเลือก/หมวดวิชา</h4>
                   <p className="curriculum-courses">
-                    คพ.180 และ (คพ.362 หรือ 333 หรือ 380)
+                    คพ.180 และ (คพ.262 หรือ 331 หรือ 240)
                   </p>
                 </div>
 
