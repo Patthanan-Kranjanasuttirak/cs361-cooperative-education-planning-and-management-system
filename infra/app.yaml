@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: CS361 Co-op - stack 2 of 2 - IAM roles, Lambda (backend + 4 Cognito triggers), Cognito (Google login), API Gateway
+Description: CS361 Co-op - stack 2 of 2 - IAM roles, Lambda (backend + 4 Cognito triggers), Cognito (Google login), API Gateway, CloudWatch alarms and dashboard
 
 # Built from DEPLOY_AWS.md sections 4, 5, 7 and 8. Deploy infra/network-data.yaml (stack 1) first:
 # this stack imports its Exports (VPC, subnets, security group, database, buckets).
@@ -12,9 +12,44 @@ Parameters:
     Default: cs361-coop
     AllowedPattern: '^[a-z][a-z0-9-]{2,30}$'
     Description: Must be the same Prefix used for stack 1.
+  # Defaults below match the hand-made production system (checked 2026-12-03), so a copy behaves like production
+  # and load test results apply to it.
   LambdaRuntime:
     Type: String
-    Default: nodejs22.x
+    Default: nodejs24.x
+  BackendArchitecture:
+    Type: String
+    Default: arm64
+    AllowedValues: [arm64, x86_64]
+    Description: CPU type of the backend Lambda. Production uses arm64 (about 20 percent cheaper). The backend has no native modules, so the same zip runs on both.
+  BackendMemory:
+    Type: Number
+    Default: 256
+    MinValue: 128
+    MaxValue: 3008
+    Description: Memory (MB) of the backend Lambda. CPU grows with memory. Production uses 256.
+  DbPoolMax:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 10
+    Description: DB_POOL_MAX, database connections per backend Lambda instance. Total connections = concurrent Lambdas x this value. One Lambda serves one request at a time, so keep 1.
+  BackendReservedConcurrency:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 1000
+    Description: 0 = no reservation. Otherwise the maximum number of backend Lambdas running at once (protects RDS connections and keeps a test copy from using the whole account quota). AWS keeps at least 10 unreserved, so with an account quota of 10 this must stay 0.
+  AllowLoadTestData:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: true only on a load test copy (deploy.ps1 -LoadTest). Lets the backend run loadtest/seed.sql and cleanup.sql ({"action":"loadtest"}). Never true in production.
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+    Description: How long CloudWatch keeps the Lambda logs. The log groups belong to this stack, so deleting the stack deletes them too.
   BackendCodeKey:
     Type: String
     Description: S3 key of the backend zip in the artifacts bucket (use a new key for every build so Lambda updates).
@@ -66,17 +101,43 @@ Parameters:
     AllowedPattern: '^[a-z][a-z0-9]{0,15}$'
   ApiThrottleRate:
     Type: Number
-    Default: 20
+    Default: 50
+    MinValue: 1
+    Description: Steady requests per second for the whole stage. Above it clients get 429. The load test (account Lambda quota 10) saw Lambda throttling from about 60 requests per second, so 50 keeps a margin.
   ApiThrottleBurst:
     Type: Number
-    Default: 40
+    Default: 100
+    MinValue: 1
   ApiDeploymentVersion:
     Type: String
     Default: '1'
     Description: Change this value after editing API routes so that API Gateway creates a new deployment.
+  EnableAlarms:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Create CloudWatch alarms for API errors, Lambda errors and throttles, and RDS CPU, connections and storage (the first 10 alarms of an account are free).
+  AlarmEmail:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    Description: Optional. Alarms send an email here. AWS sends a confirmation email first; the subscription works only after the link in it is clicked.
+  RdsConnectionsAlarmThreshold:
+    Type: Number
+    Default: 60
+    Description: Alarm when the database has this many connections (db.t4g.micro allows about 80).
+  CreateDashboard:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Create a CloudWatch dashboard <Prefix>-monitoring with the graphs used for load tests (the first 3 dashboards of an account are free).
 
 Conditions:
   HasDomainPrefix: !Not [!Equals [!Ref CognitoDomainPrefix, '']]
+  HasReservedConcurrency: !Not [!Equals [!Ref BackendReservedConcurrency, 0]]
+  UseAlarms: !Equals [!Ref EnableAlarms, 'true']
+  HasAlarmEmail: !And [!Condition UseAlarms, !Not [!Equals [!Ref AlarmEmail, '']]]
+  UseDashboard: !Equals [!Ref CreateDashboard, 'true']
   # Cognito rejects duplicate callback URLs, so the localhost entry is added only when WebOrigin is not localhost already.
   WebOriginIsLocalhost: !Equals [!Ref WebOrigin, 'http://localhost:5173']
 
@@ -132,15 +193,61 @@ Resources:
       Tags:
         - { Key: Project, Value: !Ref Prefix }
 
+  # ---------------------------------------------------------------- Log groups
+  # Created by the stack (not by Lambda on first run), so they get a retention period and are deleted with the stack.
+  # A log group with the same name that is left from an older copy blocks creation; deploy.ps1 checks for that first.
+  BackendLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${Prefix}-api'
+      RetentionInDays: !Ref LogRetentionDays
+
+  PreSignUpLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${Prefix}-pre-sign-up'
+      RetentionInDays: !Ref LogRetentionDays
+
+  DefineAuthChallengeLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${Prefix}-define-auth-challenge'
+      RetentionInDays: !Ref LogRetentionDays
+
+  CreateAuthChallengeLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${Prefix}-create-auth-challenge'
+      RetentionInDays: !Ref LogRetentionDays
+
+  VerifyAuthChallengeLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${Prefix}-verify-auth-challenge'
+      RetentionInDays: !Ref LogRetentionDays
+
   # ---------------------------------------------------------------- Cognito trigger Lambdas (outside the VPC, they call the TU API)
+  # Trigger timeout 5 s and memory 256 MB match production (verify calls the TU API, which can be slow).
   PreSignUpFunction:
     Type: AWS::Lambda::Function
+    DependsOn: PreSignUpLogGroup
     Properties:
       FunctionName: !Sub '${Prefix}-pre-sign-up'
       Runtime: !Ref LambdaRuntime
       Handler: index.handler
       Role: !GetAtt TriggerRole.Arn
-      Timeout: 3
+      Timeout: 5
+      MemorySize: 256
       Code:
         S3Bucket: { 'Fn::ImportValue': !Sub '${Prefix}-ArtifactsBucketName' }
         S3Key: !Sub '${TriggerKeyPrefix}pre-sign-up.zip'
@@ -149,12 +256,14 @@ Resources:
 
   DefineAuthChallengeFunction:
     Type: AWS::Lambda::Function
+    DependsOn: DefineAuthChallengeLogGroup
     Properties:
       FunctionName: !Sub '${Prefix}-define-auth-challenge'
       Runtime: !Ref LambdaRuntime
       Handler: index.handler
       Role: !GetAtt TriggerRole.Arn
-      Timeout: 3
+      Timeout: 5
+      MemorySize: 256
       Code:
         S3Bucket: { 'Fn::ImportValue': !Sub '${Prefix}-ArtifactsBucketName' }
         S3Key: !Sub '${TriggerKeyPrefix}define-auth-challenge.zip'
@@ -163,12 +272,14 @@ Resources:
 
   CreateAuthChallengeFunction:
     Type: AWS::Lambda::Function
+    DependsOn: CreateAuthChallengeLogGroup
     Properties:
       FunctionName: !Sub '${Prefix}-create-auth-challenge'
       Runtime: !Ref LambdaRuntime
       Handler: index.handler
       Role: !GetAtt TriggerRole.Arn
-      Timeout: 3
+      Timeout: 5
+      MemorySize: 256
       Code:
         S3Bucket: { 'Fn::ImportValue': !Sub '${Prefix}-ArtifactsBucketName' }
         S3Key: !Sub '${TriggerKeyPrefix}create-auth-challenge.zip'
@@ -177,12 +288,14 @@ Resources:
 
   VerifyAuthChallengeFunction:
     Type: AWS::Lambda::Function
+    DependsOn: VerifyAuthChallengeLogGroup
     Properties:
       FunctionName: !Sub '${Prefix}-verify-auth-challenge'
       Runtime: !Ref LambdaRuntime
       Handler: index.handler
       Role: !GetAtt TriggerRole.Arn
       Timeout: 5
+      MemorySize: 256
       Environment:
         Variables:
           TU_API_KEY: !Ref TuApiKey
@@ -314,13 +427,16 @@ Resources:
   # ---------------------------------------------------------------- Backend Lambda (inside the VPC)
   BackendFunction:
     Type: AWS::Lambda::Function
+    DependsOn: BackendLogGroup
     Properties:
       FunctionName: !Sub '${Prefix}-api'
       Runtime: !Ref LambdaRuntime
+      Architectures: [!Ref BackendArchitecture]
       Handler: src/lambda.handler
       Role: !GetAtt BackendRole.Arn
       Timeout: 30
-      MemorySize: 512
+      MemorySize: !Ref BackendMemory
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref BackendReservedConcurrency, !Ref 'AWS::NoValue']
       VpcConfig:
         SubnetIds: !Split [',', { 'Fn::ImportValue': !Sub '${Prefix}-PrivateSubnetIds' }]
         SecurityGroupIds:
@@ -339,6 +455,8 @@ Resources:
           DB_PASSWORD: !Ref DbPassword
           MOCK_LOGINS: !Ref MockLogins
           MOCK_PASSWORD: !Ref MockPassword
+          DB_POOL_MAX: !Ref DbPoolMax
+          ALLOW_LOADTEST_DATA: !Ref AllowLoadTestData
       Code:
         S3Bucket: { 'Fn::ImportValue': !Sub '${Prefix}-ArtifactsBucketName' }
         S3Key: !Ref BackendCodeKey
@@ -642,6 +760,193 @@ Resources:
       Principal: apigateway.amazonaws.com
       SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*'
 
+  # ---------------------------------------------------------------- Monitoring (CloudWatch alarms, email, dashboard)
+  # The database is in stack 1, but its name is fixed (<Prefix>-db), so the RDS alarms live here with the others.
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      TopicName: !Sub '${Prefix}-alarms'
+      Tags:
+        - { Key: Project, Value: !Ref Prefix }
+
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # Errors returned by the backend or by API Gateway itself (500, 502, 504).
+  ApiServerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseAlarms
+    Properties:
+      AlarmName: !Sub '${Prefix}-api-5xx'
+      AlarmDescription: API returned 5 or more server errors (5XX) in 5 minutes. Check the backend Lambda logs.
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - { Name: ApiName, Value: !Sub '${Prefix}-api' }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref 'AWS::NoValue']
+
+  # Mostly 429 (stage throttling) when traffic is above ApiThrottleRate; also counts 401/403.
+  ApiClientErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseAlarms
+    Properties:
+      AlarmName: !Sub '${Prefix}-api-4xx'
+      AlarmDescription: API returned 100 or more client errors (4XX, mostly 429 throttling) in 5 minutes. Traffic may be above ApiThrottleRate.
+      Namespace: AWS/ApiGateway
+      MetricName: 4XXError
+      Dimensions:
+        - { Name: ApiName, Value: !Sub '${Prefix}-api' }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 100
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref 'AWS::NoValue']
+
+  # Lambda could not start another instance (account or reserved concurrency limit reached).
+  LambdaThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseAlarms
+    Properties:
+      AlarmName: !Sub '${Prefix}-lambda-throttles'
+      AlarmDescription: The backend Lambda was throttled (concurrency limit reached). Requests failed with 5XX.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - { Name: FunctionName, Value: !Ref BackendFunction }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref 'AWS::NoValue']
+
+  LambdaErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseAlarms
+    Properties:
+      AlarmName: !Sub '${Prefix}-lambda-errors'
+      AlarmDescription: The backend Lambda failed 5 or more times in 5 minutes (crash or timeout). Check its logs.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - { Name: FunctionName, Value: !Ref BackendFunction }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref 'AWS::NoValue']
+
+  RdsCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseAlarms
+    Properties:
+      AlarmName: !Sub '${Prefix}-rds-cpu'
+      AlarmDescription: Database CPU above 80 percent for 15 minutes. Check slow queries in Performance Insights.
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - { Name: DBInstanceIdentifier, Value: !Sub '${Prefix}-db' }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref 'AWS::NoValue']
+
+  RdsConnectionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseAlarms
+    Properties:
+      AlarmName: !Sub '${Prefix}-rds-connections'
+      AlarmDescription: Database connections are close to the limit of the instance. Consider BackendReservedConcurrency or a larger instance.
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Dimensions:
+        - { Name: DBInstanceIdentifier, Value: !Sub '${Prefix}-db' }
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref RdsConnectionsAlarmThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref 'AWS::NoValue']
+
+  RdsStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseAlarms
+    Properties:
+      AlarmName: !Sub '${Prefix}-rds-free-storage'
+      AlarmDescription: Database free storage is below 2 GB.
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions:
+        - { Name: DBInstanceIdentifier, Value: !Sub '${Prefix}-db' }
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2147483648
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref 'AWS::NoValue']
+
+  # Same four graphs as the hand-made load test dashboard: API, latency, Lambda, RDS.
+  MonitoringDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Condition: UseDashboard
+    Properties:
+      DashboardName: !Sub '${Prefix}-monitoring'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {"type": "metric", "x": 0, "y": 0, "width": 12, "height": 6, "properties": {
+              "title": "API requests and errors (per minute)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "Sum",
+              "metrics": [
+                ["AWS/ApiGateway", "Count", "ApiName", "${Prefix}-api"],
+                [".", "4XXError", ".", "."],
+                [".", "5XXError", ".", "."]
+              ]}},
+            {"type": "metric", "x": 12, "y": 0, "width": 12, "height": 6, "properties": {
+              "title": "API latency p95 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stat": "p95",
+              "metrics": [
+                ["AWS/ApiGateway", "Latency", "ApiName", "${Prefix}-api"],
+                [".", "IntegrationLatency", ".", "."]
+              ]}},
+            {"type": "metric", "x": 0, "y": 6, "width": 12, "height": 6, "properties": {
+              "title": "Backend Lambda", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+              "metrics": [
+                ["AWS/Lambda", "Invocations", "FunctionName", "${Prefix}-api", {"stat": "Sum"}],
+                [".", "ConcurrentExecutions", ".", ".", {"stat": "Maximum", "yAxis": "right"}],
+                [".", "Throttles", ".", ".", {"stat": "Sum"}],
+                [".", "Errors", ".", ".", {"stat": "Sum"}]
+              ]}},
+            {"type": "metric", "x": 12, "y": 6, "width": 12, "height": 6, "properties": {
+              "title": "Database (RDS)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+              "metrics": [
+                ["AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${Prefix}-db", {"stat": "Average"}],
+                [".", "DatabaseConnections", ".", ".", {"stat": "Maximum"}],
+                [".", "CPUCreditBalance", ".", ".", {"stat": "Maximum", "yAxis": "right"}]
+              ]}}
+          ]
+        }
+
 Outputs:
   # The values below are what the frontend (Amplify environment variables) needs.
   ApiUrl:
@@ -665,3 +970,7 @@ Outputs:
       - DomainName: !If [HasDomainPrefix, !Ref CognitoDomainPrefix, !Ref Prefix]
   BackendFunctionName:
     Value: !Ref BackendFunction
+  DashboardUrl:
+    Condition: UseDashboard
+    Description: CloudWatch dashboard of this copy
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${Prefix}-monitoring'

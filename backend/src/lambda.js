@@ -1,6 +1,6 @@
 import serverless from "serverless-http";
 import app from "./app.js";
-import { migrate } from "./migrate.js";
+import { migrate, loadTestData } from "./migrate.js";
 import { VERIFIED_COGNITO_CLAIMS } from './middlewares/auth.js';
 
 // รัน API บน AWS Lambda (API Gateway → Lambda)
@@ -15,5 +15,9 @@ const api = serverless(app, {
   },
 });
 // สั่ง migrate ด้วย test event { "action": "migrate" } ใน Lambda console
-export const handler = async (event, context) =>
-  event.action === "migrate" ? migrate(event) : api(event, context);
+// ข้อมูล Load Test (ชุดทดสอบเท่านั้น): { "action": "loadtest", "step": "seed" | "cleanup" }
+export const handler = async (event, context) => {
+  if (event.action === "migrate") return migrate(event);
+  if (event.action === "loadtest") return loadTestData(event);
+  return api(event, context);
+};

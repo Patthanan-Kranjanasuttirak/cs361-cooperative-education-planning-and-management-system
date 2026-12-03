@@ -71,3 +71,47 @@ export async function migrate({ seeds = false, reset } = {}) {
     client.release();
   }
 }
+
+// ข้อมูล Load Test (loadtest/seed.sql, cleanup.sql) สำหรับชุดทดสอบเท่านั้น
+// event: { action: "loadtest", step: "seed" | "cleanup" }
+// ทำงานเมื่อ env ALLOW_LOADTEST_DATA=true ซึ่ง template ตั้งให้เฉพาะชุดที่สร้างด้วย -LoadTest
+// และไฟล์ต้องอยู่ใน zip (deploy.ps1 ใส่ให้ ส่วน CI/CD ของระบบจริงไม่ใส่) จึงรันกับ production ไม่ได้
+export async function loadTestData({ step } = {}) {
+  if (process.env.ALLOW_LOADTEST_DATA !== "true") {
+    throw new Error("ปิดอยู่: ข้อมูล Load Test ใช้ได้เฉพาะชุดทดสอบที่สร้างด้วย deploy.ps1 -LoadTest");
+  }
+  const file = { seed: "seed.sql", cleanup: "cleanup.sql" }[step];
+  if (!file) throw new Error('step ต้องเป็น "seed" หรือ "cleanup"');
+  const path = new URL(`loadtest/${file}`, root);
+  if (!existsSync(path)) throw new Error(`ไม่พบ ${file} ใน package (build ด้วย deploy.ps1)`);
+
+  const pool = await getPool();
+  const client = await pool.connect();
+  let locked = false;
+  try {
+    locked = (await client.query("SELECT pg_try_advisory_lock($1) AS ok", [LOCK_ID])).rows[0].ok;
+    if (!locked) throw new Error("มี migration อื่นกำลังรันอยู่ รอสักครู่แล้วลองใหม่");
+    if (step === "seed") {
+      // seed.sql ไม่ยอมรันซ้ำ จึงข้ามเมื่อมีข้อมูลอยู่แล้ว (deploy ซ้ำได้โดยไม่ล้ม)
+      const found = await client.query("SELECT 1 FROM companies WHERE name LIKE '[LOADTEST]%' LIMIT 1");
+      if (found.rowCount) return { step, skipped: "มีข้อมูล Load Test อยู่แล้ว (รัน cleanup ก่อนถ้าต้องการเริ่มใหม่)" };
+      // seed.sql ตรวจค่านี้ใน session ก่อนเขียนข้อมูล
+      await client.query("SET loadtest.target = 'non-production'");
+    }
+    let results;
+    try {
+      results = [].concat(await client.query(readFileSync(path, "utf8")));
+    } catch (e) {
+      // ไฟล์เปิด BEGIN เอง ถ้าล้มกลางทาง transaction ยังค้างอยู่ใน client ต้องปิดก่อนคืน client
+      await client.query("ROLLBACK").catch(() => {});
+      throw new Error(`loadtest/${file}: ${e.message}`);
+    }
+    // ตารางสรุปท้ายไฟล์ (จำนวนแถวที่สร้าง / ที่เหลือหลังลบ)
+    return { step, result: results.filter((r) => r.rows?.length).at(-1)?.rows ?? [] };
+  } finally {
+    // client ถูกใช้ซ้ำโดย request ถัดไป จึงคืนค่า session ก่อนคืน client
+    await client.query("RESET loadtest.target").catch(() => {});
+    if (locked) await client.query("SELECT pg_advisory_unlock($1)", [LOCK_ID]).catch(() => {});
+    client.release();
+  }
+}

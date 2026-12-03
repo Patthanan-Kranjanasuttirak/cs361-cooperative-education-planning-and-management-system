@@ -32,19 +32,31 @@ IaC สร้าง "สถานที่" (VPC, RDS, Lambda ฯลฯ) ส่�
 | Stack | ไฟล์ | สร้างอะไร |
 |---|---|---|
 | **1** `<prefix>-data` (14 resources) | `infra/network-data.yaml` | VPC แบบ private 2 AZ (ไม่มี NAT/IGW), sg-lambda และ sg-rds, S3 gateway endpoint, RDS PostgreSQL (ไม่ public), S3 bucket ไฟล์ผู้ใช้, S3 bucket พัก zip ของ Lambda |
-| **2** `<prefix>-app` (44 resources) | `infra/app.yaml` | IAM role, Lambda backend (ใน VPC) และ trigger 4 ตัว (นอก VPC), Cognito (user pool, app client, domain, managed login, Google provider), API Gateway (routes, authorizer, CORS, stage) พร้อม environment variable ของ Lambda ครบ |
+| **2** `<prefix>-app` (57 resources, 59 เมื่อใส่ `-AlarmEmail`) | `infra/app.yaml` | IAM role, Lambda backend (ใน VPC) และ trigger 4 ตัว (นอก VPC), log group ของ Lambda 5 ตัว, Cognito (user pool, app client, domain, managed login, Google provider), API Gateway (routes, authorizer, CORS, stage, throttling) พร้อม environment variable ของ Lambda ครบ, CloudWatch alarm 7 ตัว (+ SNS ส่งอีเมล) และ dashboard (ดู A11) |
 | **3** `<prefix>-web` (ไม่บังคับ) | `infra/frontend.yaml` | Amplify Hosting ผูกกับ GitHub repo พร้อม env และกฎ SPA (สร้างเมื่อใส่ `-GitHubRepo`) |
+| ระดับบัญชี (สร้างครั้งเดียว) | `infra/budget.yaml` | Budget รายเดือนพร้อมอีเมลเตือน (ดู A11) ไม่ผูกกับ prefix ใด |
+
+**ค่าเริ่มต้นตรงกับระบบจริง** (ตรวจเมื่อ 3 ธ.ค. 2026): Lambda backend `nodejs24.x` / `arm64` / 256 MB / timeout 30 s, trigger timeout 5 s / 256 MB, `DB_POOL_MAX=1`, RDS `db.t4g.micro` / PostgreSQL 18 / Performance Insights เปิด ชุดที่สร้างจาก template จึงทำงานเหมือนระบบจริง และผล load test ใช้แทนระบบจริงได้ ส่วนที่ต่างกันโดยตั้งใจ: storage gp3 (ระบบจริงเป็น gp2) และ API throttle 50/100 (ระบบจริงยังไม่ได้ตั้ง)
 
 ลำดับต้องเป็น stack 1 ก่อน stack 2 (stack 2 อ่านค่าจาก stack 1 และต้องมี zip ของ Lambda ใน bucket ก่อน)
 
 ### A3. สิ่งที่ต้องมีก่อน
 1. **AWS CLI v2** และล็อกอินแล้ว: `aws login` (หรือ `aws configure`) ตรวจด้วย `aws sts get-caller-identity`
 2. **Node.js 20+ และ npm** (ใช้ `npm ci` build backend)
-3. Windows 10/11 และ PowerShell (ใช้ `tar.exe` ที่มากับระบบทำ zip ที่ Lambda อ่านได้)
+3. **PowerShell** ตามระบบปฏิบัติการ (สคริปต์ชุดเดียวใช้ได้ทุกเครื่อง):
+
+   | เครื่อง | ติดตั้ง | สั่งรัน |
+   |---|---|---|
+   | Windows 10/11 | มีอยู่แล้ว (Windows PowerShell 5.1 ใช้ `tar.exe` ของระบบทำ zip) | `powershell -ExecutionPolicy Bypass -File infra\deploy.ps1 ...` |
+   | macOS | `brew install powershell awscli node` (`zip` มีอยู่แล้ว) | `pwsh infra/deploy.ps1 ...` |
+   | Linux | PowerShell 7, AWS CLI, Node.js และ `zip` | `pwsh infra/deploy.ps1 ...` |
+
+   ตัวอย่างในไฟล์นี้เขียนแบบ Windows บน Mac ให้เปลี่ยนส่วนหน้าเป็น `pwsh infra/deploy.ps1` แล้วใช้พารามิเตอร์เหมือนเดิมทุกตัว ส่วนการตั้งค่าลับ เช่น `$env:MOCK_PASSWORD = '...'` ใช้ได้ทั้งใน `pwsh` และ Windows PowerShell (ถ้าตั้งใน zsh ของ Terminal ให้ใช้ `export MOCK_PASSWORD='...'` ก่อนเรียก `pwsh`)
+   CI ทดสอบ build ของสคริปต์บน macOS, Linux และ Windows ทุกครั้งที่แก้ `infra/` (`validate-infra.yml` job `deploy-script`)
 4. สิทธิ์สร้าง VPC, RDS, IAM, Lambda, Cognito, API Gateway (บัญชีที่ใช้ทดสอบมี `AccountFullAccessRole`)
 
 ### A4. สร้างระบบใหม่ (ครั้งแรก)
-รันที่โฟลเดอร์ root ของโปรเจกต์ ใช้ **prefix ที่ไม่ใช่ `cs361-coop`** (สคริปต์ปฏิเสธ เพราะชื่อชนกับทรัพยากรที่สร้างมือ):
+รันที่โฟลเดอร์ root ของโปรเจกต์ ใช้ **prefix ที่ไม่ใช่ `cs361-coop`** (สคริปต์ปฏิเสธ เพราะชื่อชนกับทรัพยากรที่สร้างมือ) บน Mac ใช้ `pwsh infra/deploy.ps1` แทนส่วนหน้า:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File infra\deploy.ps1 -Prefix cs361-coop-test -MockLogins "committee.v3@tu.ac.th,staff.v3@tu.ac.th,company.v3@example.test,company.other.v3@example.test" -Seed
@@ -81,6 +93,12 @@ powershell -ExecutionPolicy Bypass -File infra\deploy.ps1 -Prefix cs361-coop-tes
 | `-MockLogins` | ว่าง | อีเมลบัญชี demo คั่นด้วย `,` ไม่มีเว้นวรรค |
 | `-GitHubRepo` | ว่าง | URL ของ repo (`https://github.com/<owner>/<repo>` ไม่มี `.git` ไม่มี `/` ท้าย) เมื่อใส่ จะสร้าง Amplify ด้วย (ดู A5) |
 | `-GitHubBranch` | `main` | branch ที่ Amplify build |
+| `-AlarmEmail` | ว่าง | อีเมลรับแจ้งเตือนจาก alarm (AWS ส่งอีเมลยืนยันก่อน ต้องกดลิงก์ในอีเมลนั้น) ถ้าไม่ใส่ alarm ยังถูกสร้างแต่ไม่ส่งอีเมล |
+| `-ApiThrottleRate`, `-ApiThrottleBurst` | template: 50 / 100 | เพดาน request ต่อวินาทีของ API (เกินได้ 429) ใช้ปรับตอน load test |
+| `-BackendMemory` | template: 256 | memory ของ Lambda backend (MB) |
+| `-BackendReservedConcurrency` | template: 0 (ไม่จอง) | จำนวน Lambda backend สูงสุดที่รันพร้อมกัน ใช้กันชุดทดสอบไม่ให้แย่งโควตาของระบบจริง และกัน connection ของ RDS เต็ม **ใช้ได้เมื่อโควตาของบัญชีมากกว่า 10** (สคริปต์ตรวจให้) |
+| `-LoadTest` | ปิด | สร้างเป็นชุด load test: เปิดให้ใช้ข้อมูลทดสอบ ใช้บัญชีทดสอบเป็น mock login และรัน `loadtest/seed.sql` (A12) |
+| `-LoadTestData seed\|cleanup` | ว่าง | ใส่หรือลบข้อมูล load test ของชุดที่สร้างด้วย `-LoadTest` แล้ว โดยไม่ deploy |
 | `-Seed` | ปิด | ใส่ข้อมูลตัวอย่างตอน migrate (`005_v3-demo.sql`) |
 | `-SkipTests` | ปิด | ข้าม smoke test |
 | `-BuildOnly` | ปิด | build zip อย่างเดียว ไม่เรียก AWS |
@@ -167,7 +185,7 @@ powershell -ExecutionPolicy Bypass -File infra\deploy.ps1 -Prefix cs361-coop-tes
 **สิ่งที่ `-Destroy` ไม่ลบ** (ลบเองถ้าไม่ต้องการ):
 - snapshot สุดท้ายของ RDS (RDS → Snapshots → Manual)
 - พารามิเตอร์ SSM `/<prefix>/deploy/db-password` (สคริปต์พิมพ์คำสั่งลบให้)
-- **CloudWatch log group ของ Lambda** เช่น `/aws/lambda/<prefix>-api` Lambda สร้างเองตอนรันครั้งแรก ไม่อยู่ใน template จึงไม่ถูกลบและไม่มีอายุเก็บ (ตรวจแล้วว่าค้างจริงหลังลบชุดทดสอบ): `aws logs delete-log-group --log-group-name /aws/lambda/<prefix>-api --region ap-southeast-2`
+- **CloudWatch log group ของ Lambda เฉพาะชุดที่สร้างก่อน 3 ธ.ค. 2026** ตอนนั้น Lambda สร้าง log group เองจึงไม่ถูกลบ ชุดที่สร้างหลังจากนั้น log group อยู่ใน stack 2 (เก็บ 14 วัน) และถูกลบพร้อม stack `-Destroy` พิมพ์คำสั่งลบ log group ที่ค้างให้ (เช่น `aws logs delete-log-group --log-group-name /aws/lambda/<prefix>-api --region ap-southeast-2`)
 
 ### A7. สิ่งที่ IaC ไม่ทำ
 
@@ -175,14 +193,17 @@ powershell -ExecutionPolicy Bypass -File infra\deploy.ps1 -Prefix cs361-coop-tes
 |---|---|---|
 | ต้องทำมือ | **Google OAuth client** และ consent screen | ไม่มี API ใน CloudFormation ต้องเพิ่ม Redirect URI ที่สคริปต์พิมพ์ให้ (template สร้างฝั่ง Cognito ที่ต่อกับ Google ให้ ถ้าไม่ส่ง Client ID/secret จะใช้ `unused`) |
 | ต้องทำมือ | **`TU_API_KEY`** | ต้องขอจากมหาวิทยาลัย |
-| ต้องทำมือ | โดเมนของตัวเอง, Budget alert, CloudTrail, alarm, WAF | ไม่อยู่ใน template |
+| ทำแยก | Budget alert | อยู่ใน `infra/budget.yaml` เป็นของระดับบัญชี จึง deploy ครั้งเดียว ไม่ใช่ทุกชุด (A11) |
+| ไม่ทำ (พิจารณาแล้ว) | CloudTrail | AWS เก็บประวัติการเรียก API ย้อนหลัง 90 วันให้ฟรีอยู่แล้ว (CloudTrail → Event history) สร้าง trail เพิ่มได้แค่ log ซ้ำและเสียค่า S3 |
+| ไม่ทำ (พิจารณาแล้ว) | WAF | ราว $5/เดือนต่อ web ACL บวกค่ากฎ ระบบมี throttling ของ API Gateway และ Cognito authorizer กันชั้นแรกไว้แล้ว |
+| ไม่ทำ (พิจารณาแล้ว) | โดเมนของตัวเอง | ต้องซื้อโดเมน และต้องแก้ CORS, callback ของ Cognito และ Google ตาม ไม่ได้ช่วยการทำงาน |
 | สร้างแต่ว่างเปล่า | **ข้อมูลใน RDS** | ได้ตารางจาก migration ใช้ `-Seed` เพื่อข้อมูลตัวอย่าง ข้อมูลจริงของระบบเดิมไม่ถูกคัดลอก |
 | สร้างแต่ว่างเปล่า | ผู้ใช้ใน Cognito, ไฟล์ใน S3, ผู้ใช้ role `company` ที่ลงทะเบียนไว้ | เป็นคนละชุดกับระบบจริง |
 | ข้อจำกัด | รหัสผ่านฐานข้อมูลเป็น environment variable ของ Lambda | VPC ไม่มี NAT จึงเรียก Secrets Manager ไม่ได้ (`cfn-lint` เตือน W1011 ซึ่งยอมรับได้) |
 | ข้อจำกัด | Backup RDS ตั้ง 1 วัน, ไม่เปิด Multi-AZ | ข้อจำกัดของ Free plan |
 | แยกคนละชุด | ระบบจริงที่สร้างมือ | ไม่ถูกแตะและไม่ใช้ร่วม รวมถึง user pool เก่า `cs361-coop-web` |
 
-**ตัวแปร env ที่ IaC ตั้งให้:** Lambda backend ได้ `AUTH_MODE`, `COGNITO_USER_POOL_ID`, `COGNITO_CLIENT_ID`, `CORS_ORIGIN`, `FILE_BUCKET`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `MOCK_LOGINS`, `MOCK_PASSWORD` (timeout 30 วินาที, memory 512 MB) ส่วน Lambda `verify-auth-challenge` ได้ `TU_API_KEY`, `MOCK_LOGINS`, `MOCK_PASSWORD` ค่าเดียวกับ backend ไม่ต้องจำให้ตรงเอง ส่วน Amplify ได้ env ครบเมื่อใช้ `-GitHubRepo` (A5)
+**ตัวแปร env ที่ IaC ตั้งให้:** Lambda backend ได้ `AUTH_MODE`, `COGNITO_USER_POOL_ID`, `COGNITO_CLIENT_ID`, `CORS_ORIGIN`, `FILE_BUCKET`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `MOCK_LOGINS`, `MOCK_PASSWORD`, `DB_POOL_MAX` (timeout 30 วินาที, memory 256 MB, arm64) ส่วน Lambda `verify-auth-challenge` ได้ `TU_API_KEY`, `MOCK_LOGINS`, `MOCK_PASSWORD` ค่าเดียวกับ backend ไม่ต้องจำให้ตรงเอง ส่วน Amplify ได้ env ครบเมื่อใช้ `-GitHubRepo` (A5)
 
 ### A8. แก้ปัญหา
 
@@ -197,6 +218,9 @@ powershell -ExecutionPolicy Bypass -File infra\deploy.ps1 -Prefix cs361-coop-tes
 | Google ขึ้น `redirect_uri_mismatch` | เพิ่ม Redirect URI ที่สคริปต์พิมพ์ให้ใน Google Cloud ให้ตรงทุกตัวอักษร |
 | Stack `<prefix>-web` ล้มด้วย `list-repository-webhooks ... 404` | token ไม่มีสิทธิ์จัดการ webhook (เคยเจอ: `scopes` ว่างเปล่า) ตรวจด้วยคำสั่งใน A5 แล้วสร้าง token classic ใหม่ที่ติ๊ก `repo` และ `admin:repo_hook` ลบ stack ที่ค้างก่อนรันใหม่ |
 | token AWS หมดอายุระหว่างทำงาน | `aws login` ใหม่ แล้วรันคำสั่งเดิมซ้ำ |
+| สคริปต์หยุดที่ "log groups already exist but do not belong to the stack" | log group ชื่อเดียวกันค้างจากชุดเก่า ลบด้วยคำสั่งที่สคริปต์พิมพ์ให้ (มีแค่ log เก่า) แล้วรันใหม่ |
+| สคริปต์หยุดที่ `-BackendReservedConcurrency ... leaves ... unreserved executions` | โควตา Lambda ของบัญชีไม่พอ (ตอนนี้ 10 ซึ่ง AWS บังคับให้เหลือไม่จองไว้ 10) ขอเพิ่มที่ Service Quotas → AWS Lambda → Concurrent executions หรือไม่ใส่พารามิเตอร์นี้ |
+| ไม่ได้อีเมลจาก alarm | ต้องกดลิงก์ในอีเมล "AWS Notification - Subscription Confirmation" ก่อน (ดูในโฟลเดอร์ spam ด้วย) |
 
 ### A9. หลักฐานที่ควรเก็บเมื่อส่งงาน
 - ภาพ terminal ที่รัน `deploy.ps1` จบพร้อม `[PASS]` ทุกข้อ
@@ -217,6 +241,69 @@ powershell -ExecutionPolicy Bypass -File infra\deploy.ps1 -Prefix cs361-coop-tes
 | Amplify (stack 3, `-GitHubRepo`) | **สร้างและ build สำเร็จ** (รอบแรกล้มเพราะ GitHub token ไม่มีสิทธิ์ webhook แก้ที่ token แล้วรอบที่สองผ่าน) ได้โดเมน `https://main.<app-id>.amplifyapp.com` และ smoke test ของ backend ผ่าน 4 ข้อ ข้อที่ 5 (หน้าเว็บ) ล้มรอบแรกเพราะตรวจ `HTTP 200` เข้มเกินจริง (ระบบจริงก็ตอบ 404 + เนื้อหาแอป) แก้เป็นตรวจเนื้อหาแล้ว และยืนยันกับทั้งชุดทดสอบและระบบจริงแล้ว แต่ยังไม่ได้รัน deploy เต็มซ้ำหลังแก้ |
 | ไม่ได้ใส่ Google และ TU API | ชุดทดสอบใช้ค่า `unused` จึงล็อกอินด้วย Google และบัญชี TU ไม่ได้ (ทดสอบได้เฉพาะบัญชี mock ถ้าตั้ง `-MockLogins` และ `MOCK_PASSWORD`) ไม่เกี่ยวกับความล้มเหลวของ smoke test |
 | ยังไม่ได้ทดสอบ | `-CodeOnly` และ Google login กับชุดทดสอบ |
+| การเปลี่ยนแปลง 3 ธ.ค. 2026 (ค่าตรงกับระบบจริง, log group, alarm, dashboard, budget, reserved concurrency, `-LoadTest`) | ผ่าน `cfn-lint`, `aws cloudformation validate-template`, `-BuildOnly` (zip มี `src/schema/loadtest/`) และทดสอบว่า action `loadtest` ปฏิเสธเมื่อไม่มี `ALLOW_LOADTEST_DATA=true` **ยังไม่ได้ deploy จริง** |
+| `deploy.ps1` บน macOS / Linux (PowerShell 7) | ทดสอบบน Windows PowerShell 5.1 ในเครื่องแล้ว (build และ `Invoke-Http` กับ API จริง) ส่วน macOS, Linux และ PowerShell 7 ทดสอบผ่าน CI job `deploy-script` หลัง push (เฉพาะ `-BuildOnly`) **ยังไม่มีใครรัน deploy เต็มบน Mac จริง** |
+
+### A11. Monitoring และ Budget
+
+**Alarm** (สร้างกับทุกชุดใน stack 2 ปิดได้ด้วยพารามิเตอร์ `EnableAlarms=false` ของ template) ส่งอีเมลเมื่อใส่ `-AlarmEmail`:
+
+| Alarm | เตือนเมื่อ | บอกอะไร |
+|---|---|---|
+| `<prefix>-api-5xx` | 5XX ≥ 5 ครั้งใน 5 นาที | backend พังหรือ Lambda ถูก throttle |
+| `<prefix>-api-4xx` | 4XX ≥ 100 ครั้งใน 5 นาที | ส่วนใหญ่เป็น 429 คือ traffic เกิน `ApiThrottleRate` |
+| `<prefix>-lambda-throttles` | Lambda throttle ≥ 1 ครั้งใน 5 นาที | ชนเพดาน concurrency (บัญชีหรือ reserved) |
+| `<prefix>-lambda-errors` | Lambda error ≥ 5 ครั้งใน 5 นาที | โค้ดพังหรือ timeout |
+| `<prefix>-rds-cpu` | CPU เฉลี่ย > 80% นาน 15 นาที | ฐานข้อมูลทำงานหนัก ดู query ช้าใน Performance Insights |
+| `<prefix>-rds-connections` | connections ≥ 60 | ใกล้เพดานของ `db.t4g.micro` (ราว 80) |
+| `<prefix>-rds-free-storage` | พื้นที่ว่าง < 2 GB | ดิสก์ใกล้เต็ม |
+
+**Dashboard** `<prefix>-monitoring` มี 4 กราฟแบบเดียวกับที่ใช้ตอน load test (API requests/errors, latency p95, Lambda, RDS) สคริปต์พิมพ์ลิงก์ให้ตอนจบ ตอน load test ชุดใหม่จึงไม่ต้องสร้าง dashboard เอง ค่าใช้จ่าย: alarm 10 ตัวแรกของบัญชีและ dashboard 3 อันแรกฟรี
+
+**Budget** (ทำครั้งเดียวต่อบัญชี) เตือนทางอีเมลเมื่อใช้ไป 50% และ 100% ของวงเงิน และเมื่อ AWS คาดว่าสิ้นเดือนจะเกิน คิดค่าใช้จ่าย **ก่อนหักเครดิต** เพื่อให้เห็นการใช้งานจริงแม้เครดิตยังจ่ายแทนอยู่:
+
+```powershell
+aws cloudformation deploy --stack-name cs361-coop-budget --template-file infra/budget.yaml --parameter-overrides AlertEmail=<อีเมล> MonthlyLimitUsd=20 --region ap-southeast-2
+```
+
+ลบ: `aws cloudformation delete-stack --stack-name cs361-coop-budget --region ap-southeast-2`
+
+### A12. Load test
+
+ชุด load test สร้างจาก template เดียวกับชุดอื่น (เลิกใช้ template แยกบน branch `test/loadtest`) ต่างกันแค่พารามิเตอร์ วิธียิงและรายละเอียดข้อมูลทดสอบอยู่ใน [loadtest/README.md](loadtest/README.md)
+
+**สร้าง** (ต้องตั้ง `MOCK_PASSWORD` ก่อน ใช้เป็นรหัสของบัญชีทดสอบ):
+
+Windows (PowerShell):
+
+```powershell
+$env:MOCK_PASSWORD = '<รหัสสำหรับชุดทดสอบ ห้ามใช้ค่าของระบบจริง>'
+powershell -ExecutionPolicy Bypass -File infra\deploy.ps1 -Prefix cs361-coop-lt -LoadTest -AlarmEmail <อีเมล>
+```
+
+macOS (Terminal):
+
+```bash
+export MOCK_PASSWORD='<รหัสสำหรับชุดทดสอบ ห้ามใช้ค่าของระบบจริง>'
+pwsh infra/deploy.ps1 -Prefix cs361-coop-lt -LoadTest -AlarmEmail <อีเมล>
+```
+
+ชื่อชุด `cs361-coop-lt` เป็นชื่อเดียวกับชุดเดิมที่สร้างจาก template แยก (ลบแล้วเมื่อ 3 ธ.ค. 2026) แต่ชุดใหม่มี 2 stack คือ `cs361-coop-lt-data` และ `cs361-coop-lt-app`
+
+`-LoadTest` ทำ 3 อย่างเพิ่มจากการสร้างปกติ:
+1. ตั้ง `AllowLoadTestData=true` ให้ Lambda รัน `loadtest/seed.sql` และ `cleanup.sql` ได้ (ระบบจริงเป็น `false` เสมอ)
+2. ใช้บัญชีทดสอบ 18 บัญชีเป็น `MockLogins` (ถ้าไม่ได้ใส่ `-MockLogins` เอง)
+3. รัน `seed.sql` หลัง migrate (ข้ามถ้ามีข้อมูลอยู่แล้ว จึงรันคำสั่งซ้ำได้)
+
+ตอนจบสคริปต์พิมพ์คำสั่ง Locust พร้อม Client ID และ URL ของชุดนั้น และลิงก์ dashboard
+
+| ต้องการ | คำสั่ง |
+|---|---|
+| ล้างข้อมูลทดสอบ / ใส่ใหม่ระหว่างรอบ | `deploy.ps1 -Prefix cs361-coop-lt -LoadTestData cleanup` แล้ว `-LoadTestData seed` |
+| ลองค่าใหม่ (ครั้งละหนึ่งค่า) | รัน `-LoadTest` ซ้ำพร้อม `-ApiThrottleRate`, `-ApiThrottleBurst`, `-BackendMemory` หรือ `-BackendReservedConcurrency` |
+| ลบทั้งชุด | `deploy.ps1 -Prefix cs361-coop-lt -Destroy` |
+
+**ข้อควรระวัง:** โควตา Lambda ของบัญชีมี 10 (ตรวจ 3 ธ.ค. 2026) และใช้ร่วมกับระบบจริง ระหว่างยิง ระบบจริงอาจโดน throttle ด้วย จึงควรยิงช่วงที่ไม่มีคนใช้ จนกว่าจะขอเพิ่มโควตาแล้วตั้ง `-BackendReservedConcurrency` ให้ชุดทดสอบ
 
 ---
 
@@ -240,7 +327,7 @@ push main (แก้ backend/ หรือ database/)
 | ไฟล์ | หน้าที่ |
 |---|---|
 | `.github/workflows/deploy-backend.yml` | ขั้นตอนข้างบน และปุ่ม Run workflow |
-| `.github/workflows/validate-infra.yml` | รัน `cfn-lint` ตรวจ template ใน `infra/` เมื่อ push (`main`, `develop`) หรือมี pull request |
+| `.github/workflows/validate-infra.yml` | รัน `cfn-lint` ตรวจ template ใน `infra/` และทดสอบ build ของ `deploy.ps1` บน macOS, Linux และ Windows เมื่อ push (`main`, `develop`) หรือมี pull request |
 | `infra/github-deploy-user.yaml` | สร้าง IAM user สิทธิ์น้อยสำหรับ GitHub (ใช้ในบัญชีนี้) |
 | `infra/github-oidc.yaml` | ทางเลือกแบบ OIDC ไม่เก็บ key (**ใช้ไม่ได้ในบัญชีนี้**) |
 

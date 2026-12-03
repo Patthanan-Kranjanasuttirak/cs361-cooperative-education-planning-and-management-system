@@ -6,6 +6,9 @@
   Steps: pre-checks -> collect inputs -> build Lambda zips -> deploy network-data.yaml -> upload zips ->
          deploy app.yaml -> run database migration -> smoke test -> print the values the frontend needs.
   It is safe to run again: CloudFormation only changes what differs. Use -Destroy to remove the copy.
+  Runs on Windows PowerShell 5.1 (Windows) and PowerShell 7 (Windows, macOS, Linux):
+    Windows: powershell -ExecutionPolicy Bypass -File infra\deploy.ps1 ...
+    macOS:   pwsh infra/deploy.ps1 ...        (brew install powershell awscli node)
   Keep this file ASCII-only (Windows PowerShell 5.1 reads scripts with the system code page).
 
 .EXAMPLE
@@ -14,6 +17,15 @@
 .EXAMPLE
   # After changing backend code: rebuild and push only the backend zip to the existing Lambda (a few minutes, no prompts)
   powershell -ExecutionPolicy Bypass -File infra\deploy.ps1 -Prefix cs361-coop-test -CodeOnly
+
+.EXAMPLE
+  # Load test copy: same settings as production, test data from loadtest/seed.sql, test accounts as demo logins
+  # (needs MOCK_PASSWORD). Add -ApiThrottleRate/-ApiThrottleBurst later to look for the next bottleneck.
+  powershell -ExecutionPolicy Bypass -File infra\deploy.ps1 -Prefix cs361-coop-lt -LoadTest -AlarmEmail you@example.com
+
+.EXAMPLE
+  # The same on macOS (PowerShell 7)
+  pwsh infra/deploy.ps1 -Prefix cs361-coop-lt -LoadTest -AlarmEmail you@example.com
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File infra\deploy.ps1 -Prefix cs361-coop-test -Destroy
@@ -33,6 +45,17 @@ param(
   # repository and uses its URL as the web origin. Needs the GITHUB_TOKEN secret (a GitHub personal access token).
   [string]$GitHubRepo = '',
   [string]$GitHubBranch = 'main',
+  # Optional settings of stack 2. When left out, the template defaults (which match production) are used on a new copy,
+  # and the current values are kept on an existing copy.
+  [string]$AlarmEmail = '',
+  [int]$ApiThrottleRate = 0,
+  [int]$ApiThrottleBurst = 0,
+  [int]$BackendMemory = 0,
+  [int]$BackendReservedConcurrency = -1,
+  # Load test copy: allow and load the test data of loadtest/seed.sql, and use the test accounts as demo logins.
+  [switch]$LoadTest,
+  # On an existing load test copy, only (re)load or remove the test data: -LoadTestData seed | cleanup
+  [ValidateSet('', 'seed', 'cleanup')][string]$LoadTestData = '',
   [switch]$Seed,
   [switch]$SkipTests,
   [switch]$BuildOnly,
@@ -43,6 +66,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# $IsWindows exists only in PowerShell 7; Windows PowerShell 5.1 (Desktop edition) runs on Windows only.
+$OnWindows = ($PSVersionTable.PSEdition -eq 'Desktop') -or $IsWindows
+$IsPwsh7 = $PSVersionTable.PSVersion.Major -ge 7
+# How to run this script again on this machine (printed in hints).
+$RunScript = if ($OnWindows) { 'powershell -ExecutionPolicy Bypass -File infra\deploy.ps1' } else { 'pwsh infra/deploy.ps1' }
 $InfraDir = $PSScriptRoot
 $RepoDir = Split-Path $InfraDir -Parent
 $BuildDir = Join-Path $InfraDir '.build'
@@ -50,15 +78,22 @@ $DataStack = "$Prefix-data"
 $AppStack = "$Prefix-app"
 $FrontendStack = "$Prefix-web"
 $TriggerNames = @('pre-sign-up', 'define-auth-challenge', 'create-auth-challenge', 'verify-auth-challenge')
+# Accounts created by loadtest/seed.sql that can log in (lt.plan* are the ones loadtest/locustfile.py uses).
+$LoadTestLogins = (@(1..8 | ForEach-Object { 'lt.plan{0:D2}@loadtest.example.test' -f $_ }) +
+  @(1..8 | ForEach-Object { 'lt.student{0:D2}@loadtest.example.test' -f $_ }) +
+  @('lt.staff@loadtest.example.test', 'lt.company@loadtest.example.test')) -join ','
 
 function Write-Step([string]$Text) { Write-Host ''; Write-Host "==> $Text" -ForegroundColor Cyan }
 
 function Resolve-Aws {
   $cmd = Get-Command aws -ErrorAction SilentlyContinue
   if ($cmd) { return $cmd.Source }
-  $default = 'C:\Program Files\Amazon\AWSCLIV2\aws.exe'
-  if (Test-Path $default) { return $default }
-  throw 'AWS CLI not found. Install it first (winget install -e --id Amazon.AWSCLI) and open a new terminal.'
+  if ($OnWindows) {
+    $default = 'C:\Program Files\Amazon\AWSCLIV2\aws.exe'
+    if (Test-Path $default) { return $default }
+    throw 'AWS CLI not found. Install it first (winget install -e --id Amazon.AWSCLI) and open a new terminal.'
+  }
+  throw 'AWS CLI not found. Install it first (macOS: brew install awscli) and open a new terminal.'
 }
 
 # Runs the AWS CLI and stops the script when it fails. Returns the output lines.
@@ -88,9 +123,12 @@ function Read-SecretValue([string]$Label, [string]$EnvName, [string]$Default = '
   $value = [Environment]::GetEnvironmentVariable($EnvName)
   if (-not [string]::IsNullOrEmpty($value)) { return $value }
   $secure = Read-Host -AsSecureString "$Label (press Enter to skip)"
-  $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
-  try { $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
-  finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+  if ($IsPwsh7) { $plain = ConvertFrom-SecureString -SecureString $secure -AsPlainText }
+  else {
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try { $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+  }
   if ([string]::IsNullOrEmpty($plain)) { return $Default }
   return $plain
 }
@@ -98,9 +136,26 @@ function Read-SecretValue([string]$Label, [string]$EnvName, [string]$Default = '
 function New-RandomPassword([int]$Length = 24) {
   $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'.ToCharArray()
   $bytes = New-Object byte[] $Length
-  $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
   $rng.GetBytes($bytes)
   return -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
+}
+
+# Password of the load test accounts (MOCK_PASSWORD) of a -LoadTest copy: MOCK_PASSWORD env var, else the SecureString
+# kept in SSM Parameter Store, else a new random one. It opens only the test accounts of this copy, never production.
+function Get-LoadTestPassword {
+  $paramName = "/$Prefix/deploy/mock-password"
+  $password = [Environment]::GetEnvironmentVariable('MOCK_PASSWORD')
+  if ([string]::IsNullOrEmpty($password)) {
+    $found = Invoke-AwsQuiet ssm get-parameter --name $paramName --with-decryption --query Parameter.Value --output text --region $Region
+    $password = if ($script:AwsQuietExit -eq 0) { ($found -join '').Trim() } else { '' }
+    if ([string]::IsNullOrEmpty($password)) {
+      $password = New-RandomPassword 24
+      Write-Host "Generated a password for the load test accounts and stored it in SSM Parameter Store ($paramName)."
+    }
+  }
+  Invoke-Aws ssm put-parameter --name $paramName --type SecureString --value $password --overwrite --region $Region | Out-Null
+  return $password
 }
 
 # DB password: DB_PASSWORD env var, else the SecureString kept in SSM Parameter Store, else a new random one.
@@ -134,16 +189,55 @@ function Test-StackExists([string]$StackName) {
   return ($script:AwsQuietExit -eq 0)
 }
 
+# Stack 2 creates the Lambda log groups itself. A log group with the same name that the stack does not own
+# (left by an older copy, where Lambda created it on first run) makes the stack fail, so stop early with the fix.
+function Assert-NoForeignLogGroups {
+  $names = @("/aws/lambda/$Prefix-api") + @($TriggerNames | ForEach-Object { "/aws/lambda/$Prefix-$_" })
+  $owned = @()
+  if (Test-StackExists $AppStack) {
+    $owned = @(Invoke-Aws cloudformation describe-stack-resources --stack-name $AppStack --region $Region `
+        --query "StackResources[?ResourceType=='AWS::Logs::LogGroup'].PhysicalResourceId" --output text) -join ' ' -split '\s+'
+  }
+  $existing = @(Invoke-Aws logs describe-log-groups --log-group-name-prefix "/aws/lambda/$Prefix-" --region $Region `
+      --query 'logGroups[].logGroupName' --output text) -join ' ' -split '\s+'
+  $foreign = @($names | Where-Object { ($existing -contains $_) -and -not ($owned -contains $_) })
+  if ($foreign.Count -gt 0) {
+    Write-Host 'These log groups already exist but do not belong to the stack, so the stack cannot create them:' -ForegroundColor Yellow
+    foreach ($name in $foreign) { Write-Host "  aws logs delete-log-group --log-group-name $name --region $Region" }
+    throw 'Delete the log groups above (they only hold old logs of this prefix) and run the script again.'
+  }
+}
+
+# AWS keeps at least 10 concurrent executions unreserved in every account, so a reservation needs a larger quota.
+function Assert-ReservedConcurrencyFits {
+  if ($BackendReservedConcurrency -le 0) { return }
+  $settings = (Invoke-Aws lambda get-account-settings --region $Region --output json) -join '' | ConvertFrom-Json
+  $quota = [int]$settings.AccountLimit.ConcurrentExecutions
+  $current = 0
+  $found = Invoke-AwsQuiet lambda get-function-concurrency --function-name "$Prefix-api" --query ReservedConcurrentExecutions --output text --region $Region
+  if ($script:AwsQuietExit -eq 0 -and ($found -join '') -match '^\d+$') { $current = [int]($found -join '') }
+  $unreservedAfter = [int]$settings.AccountLimit.UnreservedConcurrentExecutions + $current - $BackendReservedConcurrency
+  if ($unreservedAfter -lt 10) {
+    throw "-BackendReservedConcurrency $BackendReservedConcurrency leaves $unreservedAfter unreserved executions (account quota $quota, AWS needs at least 10). Ask for a higher quota in Service Quotas (AWS Lambda, Concurrent executions) or use -BackendReservedConcurrency 0."
+  }
+}
+
 function New-Zip([string]$ZipPath, [string]$WorkDir, [string[]]$Items) {
   if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
   New-Item -ItemType Directory -Force -Path (Split-Path $ZipPath -Parent) | Out-Null
-  # bsdtar (built into Windows 10/11) writes zip entries with forward slashes, which Lambda requires.
-  # Compress-Archive in Windows PowerShell 5.1 writes backslashes and breaks the Lambda package.
-  $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+  # Lambda needs zip entries with forward slashes. Windows: bsdtar (built into Windows 10/11), because
+  # Compress-Archive in Windows PowerShell 5.1 writes backslashes. macOS and Linux: zip (preinstalled on macOS).
   Push-Location $WorkDir
   try {
-    & $tar -a -cf $ZipPath @Items
-    if ($LASTEXITCODE -ne 0) { throw "tar failed while creating $ZipPath" }
+    if ($OnWindows) {
+      $tar = Join-Path $env:SystemRoot 'System32/tar.exe'
+      & $tar -a -cf $ZipPath @Items
+    }
+    else {
+      if (-not (Get-Command zip -ErrorAction SilentlyContinue)) { throw 'zip not found (Linux: sudo apt install zip).' }
+      & zip -q -r $ZipPath @Items
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Creating $ZipPath failed" }
   }
   finally { Pop-Location }
 }
@@ -155,16 +249,23 @@ function Build-Packages {
   $stage = Join-Path $BuildDir 'backend'
   New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-  Copy-Item (Join-Path $RepoDir 'backend\src') (Join-Path $stage 'src') -Recurse
-  Copy-Item (Join-Path $RepoDir 'backend\cognito-triggers') (Join-Path $stage 'cognito-triggers') -Recurse
-  Copy-Item (Join-Path $RepoDir 'backend\package.json') $stage
-  Copy-Item (Join-Path $RepoDir 'backend\package-lock.json') $stage
+  # Paths use forward slashes so the same lines work on Windows, macOS and Linux.
+  Copy-Item (Join-Path $RepoDir 'backend/src') (Join-Path $stage 'src') -Recurse
+  Copy-Item (Join-Path $RepoDir 'backend/cognito-triggers') (Join-Path $stage 'cognito-triggers') -Recurse
+  Copy-Item (Join-Path $RepoDir 'backend/package.json') $stage
+  Copy-Item (Join-Path $RepoDir 'backend/package-lock.json') $stage
 
   # SQL files used by the "migrate" action (src/schema/{init,migrations,seeds})
-  $schema = Join-Path $stage 'src\schema'
+  $schema = Join-Path $stage 'src/schema'
   New-Item -ItemType Directory -Force -Path $schema | Out-Null
   foreach ($dir in @('init', 'migrations', 'seeds')) {
-    Copy-Item (Join-Path $RepoDir "database\$dir") (Join-Path $schema $dir) -Recurse
+    Copy-Item (Join-Path $RepoDir "database/$dir") (Join-Path $schema $dir) -Recurse
+  }
+  # Load test data for the "loadtest" action. It only runs where the stack sets ALLOW_LOADTEST_DATA=true
+  # (production is built by CI/CD, which does not add these files).
+  New-Item -ItemType Directory -Force -Path (Join-Path $schema 'loadtest') | Out-Null
+  foreach ($file in @('seed.sql', 'cleanup.sql')) {
+    Copy-Item (Join-Path $RepoDir "loadtest/$file") (Join-Path $schema "loadtest/$file")
   }
 
   Push-Location $stage
@@ -177,7 +278,7 @@ function Build-Packages {
   New-Zip (Join-Path $BuildDir 'function.zip') $stage @('src', 'cognito-triggers', 'node_modules', 'package.json')
   if (-not $BackendOnly) {
     foreach ($name in $TriggerNames) {
-      New-Zip (Join-Path $BuildDir "triggers\$name.zip") (Join-Path $RepoDir "backend\cognito-triggers\$name") @('index.mjs')
+      New-Zip (Join-Path $BuildDir "triggers/$name.zip") (Join-Path $RepoDir "backend/cognito-triggers/$name") @('index.mjs')
     }
   }
   $size = [math]::Round((Get-Item (Join-Path $BuildDir 'function.zip')).Length / 1MB, 1)
@@ -199,28 +300,59 @@ function Invoke-Migration([string]$FunctionName) {
   Write-Host (Get-Content $outPath -Raw)
 }
 
+# Calls the backend Lambda with the "loadtest" action (loadtest/seed.sql or cleanup.sql). Load test copies only.
+function Invoke-LoadTestData([string]$FunctionName, [string]$Step) {
+  Write-Step "Load test data: $Step"
+  New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
+  $payloadPath = Join-Path $BuildDir 'loadtest-payload.json'
+  Set-Content -Path $payloadPath -Value ('{"action":"loadtest","step":"' + $Step + '"}') -Encoding Ascii
+  $outPath = Join-Path $BuildDir 'loadtest-result.json'
+  $invoke = (Invoke-Aws lambda invoke --function-name $FunctionName --payload ('file://' + ($payloadPath -replace '\\', '/')) `
+    --cli-binary-format raw-in-base64-out --cli-read-timeout 300 --region $Region --output json $outPath) -join '' | ConvertFrom-Json
+  if ($invoke.FunctionError) { throw "Load test data ($Step) failed: $(Get-Content $outPath -Raw -Encoding UTF8)" }
+  Write-Host (Get-Content $outPath -Raw -Encoding UTF8)
+}
+
+# Status, headers and body of a request whatever the status code. Windows PowerShell 5.1 throws on 4xx/5xx
+# (the body is then read from the exception); PowerShell 7 returns them with -SkipHttpErrorCheck. Status 0 = no answer.
+function Invoke-Http([string]$Method, [string]$Url, [hashtable]$Headers = @{}) {
+  if ($IsPwsh7) {
+    try {
+      $response = Invoke-WebRequest -Method $Method -Uri $Url -Headers $Headers -SkipHttpErrorCheck
+      return @{ Status = [int]$response.StatusCode; Headers = $response.Headers; Content = [string]$response.Content }
+    }
+    catch { return @{ Status = 0; Headers = $null; Content = '' } }
+  }
+  try {
+    $response = Invoke-WebRequest -UseBasicParsing -Method $Method -Uri $Url -Headers $Headers
+    return @{ Status = [int]$response.StatusCode; Headers = $response.Headers; Content = [string]$response.Content }
+  }
+  catch {
+    $failed = $_.Exception.Response
+    if (-not $failed) { return @{ Status = 0; Headers = $null; Content = '' } }
+    # Invoke-WebRequest has already read the body once, so rewind the stream before reading it again.
+    $stream = $failed.GetResponseStream()
+    if ($stream.CanSeek) { $stream.Position = 0 }
+    $reader = New-Object System.IO.StreamReader($stream)
+    $body = $reader.ReadToEnd(); $reader.Close()
+    return @{ Status = [int]$failed.StatusCode; Headers = $failed.Headers; Content = $body }
+  }
+}
+
 function Test-Http {
   param([string]$Name, [string]$Method, [string]$Url, [int[]]$Expected, [hashtable]$Headers = @{}, [string]$HeaderName = '', [string]$HeaderValue = '')
   $status = 0; $responseHeaders = $null
   for ($attempt = 1; $attempt -le 3; $attempt++) {
-    try {
-      $response = Invoke-WebRequest -UseBasicParsing -Method $Method -Uri $Url -Headers $Headers
-      $status = [int]$response.StatusCode; $responseHeaders = $response.Headers
-    }
-    catch {
-      if ($_.Exception.Response) {
-        $status = [int]$_.Exception.Response.StatusCode
-        $responseHeaders = $_.Exception.Response.Headers
-      }
-      else { $status = 0 }
-    }
+    $result = Invoke-Http $Method $Url $Headers
+    $status = $result.Status; $responseHeaders = $result.Headers
     if ($status -ne 0 -and $status -lt 500) { break }
     Start-Sleep -Seconds 5
   }
   $ok = $Expected -contains $status
   $detail = "HTTP $status"
   if ($ok -and $HeaderName) {
-    $actual = if ($responseHeaders) { [string]$responseHeaders[$HeaderName] } else { '' }
+    # PowerShell 7 returns each header as a list of values, 5.1 as one string.
+    $actual = if ($responseHeaders) { @($responseHeaders[$HeaderName]) -join ',' } else { '' }
     if ($actual -ne $HeaderValue) { $ok = $false; $detail += " but $HeaderName is '$actual' (expected '$HeaderValue')" }
   }
   $label = if ($ok) { 'PASS' } else { 'FAIL' }
@@ -250,22 +382,9 @@ function Test-SpaFallback([string]$Origin) {
   $name = 'Frontend serves the app for a client route (SPA fallback)'
   $rootHtml = ''; $deepHtml = ''; $deepStatus = 0
   for ($attempt = 1; $attempt -le 3; $attempt++) {
-    try { $rootHtml = (Invoke-WebRequest -UseBasicParsing -Uri "$Origin/").Content } catch { $rootHtml = '' }
-    try {
-      $response = Invoke-WebRequest -UseBasicParsing -Uri "$Origin/login/"
-      $deepStatus = [int]$response.StatusCode; $deepHtml = $response.Content
-    }
-    catch {
-      $deepHtml = ''
-      if ($_.Exception.Response) {
-        $deepStatus = [int]$_.Exception.Response.StatusCode
-        # Invoke-WebRequest has already read the body once, so rewind the stream before reading it again.
-        $stream = $_.Exception.Response.GetResponseStream()
-        if ($stream.CanSeek) { $stream.Position = 0 }
-        $reader = New-Object System.IO.StreamReader($stream)
-        $deepHtml = $reader.ReadToEnd(); $reader.Close()
-      }
-    }
+    $rootHtml = (Invoke-Http 'GET' "$Origin/").Content
+    $deep = Invoke-Http 'GET' "$Origin/login/"
+    $deepStatus = $deep.Status; $deepHtml = $deep.Content
     if ($rootHtml -match 'id="root"') { break }
     Start-Sleep -Seconds 5
   }
@@ -312,6 +431,9 @@ if ($WebOrigin -notmatch '^https?://[A-Za-z0-9.-]+(:[0-9]+)?$') {
 if ($GitHubRepo -and $GitHubRepo -notmatch '^https://github\.com/[A-Za-z0-9-]+/(?!.*\.git$)[A-Za-z0-9._-]+$') {
   throw "GitHubRepo must look like https://github.com/owner/repo (no .git, no trailing slash). Got: $GitHubRepo"
 }
+if ($AlarmEmail -and $AlarmEmail -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') {
+  throw "AlarmEmail must be an email address. Got: $AlarmEmail"
+}
 
 # ------------------------------------------------------------------ destroy
 if ($Destroy) {
@@ -342,6 +464,15 @@ if ($Destroy) {
     Write-Host "Deleted $DataStack (RDS keeps one final snapshot; delete it in the RDS console if you do not need it)"
   }
   Write-Host "The SSM parameter /$Prefix/deploy/db-password was kept. Delete it with: aws ssm delete-parameter --name /$Prefix/deploy/db-password --region $Region"
+  Invoke-AwsQuiet ssm get-parameter --name "/$Prefix/deploy/mock-password" --region $Region | Out-Null
+  if ($script:AwsQuietExit -eq 0) {
+    Write-Host "The SSM parameter /$Prefix/deploy/mock-password was kept. Delete it with: aws ssm delete-parameter --name /$Prefix/deploy/mock-password --region $Region"
+  }
+  # Copies made before the log groups moved into stack 2 leave them behind.
+  $logNames = @("/aws/lambda/$Prefix-api") + @($TriggerNames | ForEach-Object { "/aws/lambda/$Prefix-$_" })
+  $leftLogs = @(Invoke-Aws logs describe-log-groups --log-group-name-prefix "/aws/lambda/$Prefix-" --region $Region `
+      --query 'logGroups[].logGroupName' --output text) -join ' ' -split '\s+' | Where-Object { $logNames -contains $_ }
+  foreach ($name in $leftLogs) { Write-Host "Log group left from an older copy: aws logs delete-log-group --log-group-name $name --region $Region" }
   return
 }
 
@@ -371,15 +502,40 @@ if ($CodeOnly) {
   return
 }
 
+# ------------------------------------------------------------------ load test data only (existing load test copy)
+if ($LoadTestData) {
+  if (-not (Test-StackExists $AppStack)) { throw "Stack $AppStack does not exist. Create the copy first with -LoadTest." }
+  $appOut = Get-StackOutputs $AppStack
+  Invoke-LoadTestData $appOut['BackendFunctionName'] $LoadTestData
+  return
+}
+
+# ------------------------------------------------------------------ checks that need AWS (full deploy only)
+Assert-NoForeignLogGroups
+Assert-ReservedConcurrencyFits
+
 # ------------------------------------------------------------------ inputs
 Write-Step 'Collecting inputs (secrets stay in memory only)'
 $dbPassword = Get-DbPassword
-$mockPassword = Read-SecretValue 'Demo login password (MOCK_PASSWORD)' 'MOCK_PASSWORD'
-$tuApiKey = Read-SecretValue 'TU API Application-Key (TU_API_KEY)' 'TU_API_KEY'
-$googleClientId = [Environment]::GetEnvironmentVariable('GOOGLE_CLIENT_ID')
-if ([string]::IsNullOrEmpty($googleClientId)) { $googleClientId = Read-Host 'Google OAuth client ID (press Enter to use "unused")' }
-if ([string]::IsNullOrEmpty($googleClientId)) { $googleClientId = 'unused' }
-$googleClientSecret = Read-SecretValue 'Google OAuth client secret (GOOGLE_CLIENT_SECRET)' 'GOOGLE_CLIENT_SECRET' 'unused'
+if ($LoadTest) {
+  # A load test copy logs in only with the test accounts, so nothing is asked: TU and Google logins stay off
+  # unless their environment variables are set, and the test account password is generated and kept in SSM.
+  $mockPassword = Get-LoadTestPassword
+  $tuApiKey = [Environment]::GetEnvironmentVariable('TU_API_KEY')
+  $googleClientId = [Environment]::GetEnvironmentVariable('GOOGLE_CLIENT_ID')
+  $googleClientSecret = [Environment]::GetEnvironmentVariable('GOOGLE_CLIENT_SECRET')
+  if ([string]::IsNullOrEmpty($googleClientId)) { $googleClientId = 'unused' }
+  if ([string]::IsNullOrEmpty($googleClientSecret)) { $googleClientSecret = 'unused' }
+  if (-not $MockLogins) { $MockLogins = $LoadTestLogins }
+}
+else {
+  $mockPassword = Read-SecretValue 'Demo login password (MOCK_PASSWORD)' 'MOCK_PASSWORD'
+  $tuApiKey = Read-SecretValue 'TU API Application-Key (TU_API_KEY)' 'TU_API_KEY'
+  $googleClientId = [Environment]::GetEnvironmentVariable('GOOGLE_CLIENT_ID')
+  if ([string]::IsNullOrEmpty($googleClientId)) { $googleClientId = Read-Host 'Google OAuth client ID (press Enter to use "unused")' }
+  if ([string]::IsNullOrEmpty($googleClientId)) { $googleClientId = 'unused' }
+  $googleClientSecret = Read-SecretValue 'Google OAuth client secret (GOOGLE_CLIENT_SECRET)' 'GOOGLE_CLIENT_SECRET' 'unused'
+}
 if ($mockPassword -and -not $MockLogins) {
   Write-Host 'Note: MOCK_PASSWORD is set but -MockLogins is empty, so no demo login will work.' -ForegroundColor Yellow
 }
@@ -426,7 +582,7 @@ $backendKey = "backend/$stamp/function.zip"
 $triggerPrefix = "triggers/$stamp/"
 Invoke-Aws s3 cp (Join-Path $BuildDir 'function.zip') "s3://$artifacts/$backendKey" --region $Region | Out-Null
 foreach ($name in $TriggerNames) {
-  Invoke-Aws s3 cp (Join-Path $BuildDir "triggers\$name.zip") "s3://$artifacts/$triggerPrefix$name.zip" --region $Region | Out-Null
+  Invoke-Aws s3 cp (Join-Path $BuildDir "triggers/$name.zip") "s3://$artifacts/$triggerPrefix$name.zip" --region $Region | Out-Null
 }
 Write-Host "Uploaded to s3://$artifacts ($stamp)"
 
@@ -440,6 +596,12 @@ $overrides = @(
 if ($MockLogins) { $overrides += "MockLogins=$MockLogins" }
 if ($mockPassword) { $overrides += "MockPassword=$mockPassword" }
 if ($tuApiKey) { $overrides += "TuApiKey=$tuApiKey" }
+if ($AlarmEmail) { $overrides += "AlarmEmail=$AlarmEmail" }
+if ($ApiThrottleRate -gt 0) { $overrides += "ApiThrottleRate=$ApiThrottleRate" }
+if ($ApiThrottleBurst -gt 0) { $overrides += "ApiThrottleBurst=$ApiThrottleBurst" }
+if ($BackendMemory -gt 0) { $overrides += "BackendMemory=$BackendMemory" }
+if ($BackendReservedConcurrency -ge 0) { $overrides += "BackendReservedConcurrency=$BackendReservedConcurrency" }
+if ($LoadTest) { $overrides += 'AllowLoadTestData=true' }
 Invoke-Aws cloudformation deploy --stack-name $AppStack --template-file (Join-Path $InfraDir 'app.yaml') `
   --capabilities CAPABILITY_IAM --parameter-overrides @overrides `
   --no-fail-on-empty-changeset --region $Region | Out-Null
@@ -459,6 +621,7 @@ if ($GitHubRepo) {
 
 # ------------------------------------------------------------------ migrate
 Invoke-Migration $appOut['BackendFunctionName']
+if ($LoadTest) { Invoke-LoadTestData $appOut['BackendFunctionName'] 'seed' }
 
 # ------------------------------------------------------------------ smoke tests
 $allPassed = $true
@@ -485,7 +648,29 @@ Write-Host ''
 Write-Host "Google Cloud redirect URI (add it to the OAuth client if you use Google login):"
 Write-Host "  $($appOut['GoogleRedirectUri'])"
 Write-Host ''
-Write-Host "Remove this copy when finished: powershell -ExecutionPolicy Bypass -File infra\deploy.ps1 -Prefix $Prefix -Destroy"
+if ($appOut['DashboardUrl']) { Write-Host "CloudWatch dashboard: $($appOut['DashboardUrl'])" }
+if ($AlarmEmail) { Write-Host "Alarm emails go to $AlarmEmail after the link in the AWS confirmation email is clicked." }
+Write-Host ''
+if ($LoadTest) {
+  $apiHost = $appOut['ApiUrl'] -replace '/api$', ''
+  $clientId = $appOut['UserPoolClientId']
+  # The test account password is read from SSM when Locust starts, so it never has to be typed or shown.
+  $getPassword = "aws ssm get-parameter --name /$Prefix/deploy/mock-password --with-decryption --query Parameter.Value --output text --region $Region"
+  if ($OnWindows) {
+    Write-Host 'Run the load test in PowerShell:'
+    Write-Host "  `$env:COGNITO_REGION = '$Region'; `$env:COGNITO_CLIENT_ID = '$clientId'"
+    Write-Host "  `$env:LOADTEST_PASSWORD = ($getPassword)"
+  }
+  else {
+    Write-Host 'Run the load test in Terminal:'
+    Write-Host "  export COGNITO_REGION='$Region' COGNITO_CLIENT_ID='$clientId'"
+    Write-Host "  export LOADTEST_PASSWORD=`"`$($getPassword)`""
+  }
+  Write-Host "  locust -f loadtest/locustfile.py --host $apiHost"
+  Write-Host "Reset the test data between rounds: $RunScript -Prefix $Prefix -LoadTestData cleanup (then -LoadTestData seed)"
+  Write-Host ''
+}
+Write-Host "Remove this copy when finished: $RunScript -Prefix $Prefix -Destroy"
 if (-not $allPassed) {
   Write-Host 'Some smoke tests failed. See AUTOMATION.md (section A8, troubleshooting).' -ForegroundColor Red
   exit 1

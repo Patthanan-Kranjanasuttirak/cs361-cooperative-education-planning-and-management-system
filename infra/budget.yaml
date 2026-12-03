@@ -1,0 +1,66 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: CS361 Co-op - monthly cost budget with email alerts (account level, deploy once)
+
+# A budget belongs to the whole AWS account, not to one copy of the system, so it is a separate stack that is
+# deployed once (see AUTOMATION.md). The first two budgets of an account are free.
+# Credits are excluded, so the alert shows real usage even while AWS credits pay the bill
+# (with credits included the net cost stays near 0 and the alert would never fire).
+# Keep this file ASCII-only: the AWS CLI on Windows reads templates with the system code page.
+
+Parameters:
+  BudgetName:
+    Type: String
+    Default: cs361-coop-monthly
+  MonthlyLimitUsd:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    Description: Monthly limit in USD before credits.
+  AlertEmail:
+    Type: String
+    AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    Description: Who receives the alerts (no confirmation email is needed for budget alerts).
+
+Resources:
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Ref BudgetName
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyLimitUsd
+          Unit: USD
+        CostTypes:
+          IncludeCredit: false
+          IncludeRefund: false
+      NotificationsWithSubscribers:
+        # Half of the limit already spent this month.
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+        # The whole limit already spent this month.
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+        # AWS predicts the month will end above the limit (for example a forgotten test copy).
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+
+Outputs:
+  BudgetName:
+    Value: !Ref MonthlyBudget
