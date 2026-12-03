@@ -35,8 +35,8 @@ Parameters:
     MaxValue: 100
   DbEngineVersion:
     Type: String
-    Default: ''
-    Description: Leave empty to use the current RDS default for PostgreSQL, or set a version available in the region (for example 16.4).
+    Default: '18'
+    Description: PostgreSQL major version (RDS picks the default minor version). 18 matches the production database. Empty means the current RDS default.
   DbName:
     Type: String
     Default: coopdb
@@ -62,9 +62,15 @@ Parameters:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
+  DbPerformanceInsights:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Performance Insights shows slow queries (7 days are free). Production has it on.
 
 Conditions:
   HasEngineVersion: !Not [!Equals [!Ref DbEngineVersion, '']]
+  UsePerformanceInsights: !Equals [!Ref DbPerformanceInsights, 'true']
 
 Resources:
   Vpc:
@@ -205,6 +211,8 @@ Resources:
       MultiAZ: false
       BackupRetentionPeriod: !Ref DbBackupRetentionDays
       DeletionProtection: !Ref DbDeletionProtection
+      EnablePerformanceInsights: !If [UsePerformanceInsights, true, false]
+      PerformanceInsightsRetentionPeriod: !If [UsePerformanceInsights, 7, !Ref 'AWS::NoValue']
       Tags:
         - { Key: Project, Value: !Ref Prefix }
 

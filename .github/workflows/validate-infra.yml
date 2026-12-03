@@ -3,9 +3,10 @@ name: Validate infrastructure templates
 on:
   push:
     branches: [main, develop]
-    paths: ['infra/**', '.github/workflows/validate-infra.yml']
+    paths: ['infra/**', 'loadtest/**', '.github/workflows/validate-infra.yml']
   pull_request:
-    paths: ['infra/**', '.github/workflows/validate-infra.yml']
+    paths: ['infra/**', 'loadtest/**', '.github/workflows/validate-infra.yml']
+  workflow_dispatch:
 
 jobs:
   cfn-lint:
@@ -20,3 +21,53 @@ jobs:
       # W1011 (use dynamic references for secrets) is expected: the VPC has no NAT, so Lambda cannot read Secrets Manager.
       - name: Lint CloudFormation templates
         run: cfn-lint --non-zero-exit-code error infra/*.yaml
+
+  # deploy.ps1 must work on every machine the team uses. This builds the Lambda packages (no AWS access needed)
+  # and checks the HTTP helper of the smoke tests, on macOS and Linux with PowerShell 7 and on Windows with both
+  # PowerShell 7 and Windows PowerShell 5.1.
+  deploy-script:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, shell: pwsh }
+          - { os: ubuntu-latest, shell: pwsh }
+          - { os: windows-latest, shell: pwsh }
+          - { os: windows-latest, shell: powershell }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build the Lambda packages (deploy.ps1 -BuildOnly)
+        run: ./infra/deploy.ps1 -BuildOnly
+      - name: Check the package contents
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          function Get-ZipEntries([string]$Path) {
+            $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $Path).Path)
+            try { return @($zip.Entries | ForEach-Object { $_.FullName }) } finally { $zip.Dispose() }
+          }
+          $entries = Get-ZipEntries 'infra/.build/function.zip'
+          foreach ($prefix in 'src/lambda.js', 'src/schema/migrations/', 'src/schema/loadtest/seed.sql', 'node_modules/pg/') {
+            if (-not ($entries | Where-Object { $_.StartsWith($prefix) })) { throw "function.zip has no $prefix" }
+          }
+          if ($entries | Where-Object { $_.Contains('\') }) { throw 'function.zip has backslashes in entry names (Lambda cannot read them)' }
+          foreach ($name in 'pre-sign-up', 'define-auth-challenge', 'create-auth-challenge', 'verify-auth-challenge') {
+            if (((Get-ZipEntries "infra/.build/triggers/$name.zip") -join ',') -ne 'index.mjs') { throw "$name.zip must contain only index.mjs" }
+          }
+          Write-Host "Packages OK on $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion): $($entries.Count) entries"
+      - name: Check the smoke test HTTP helper
+        run: |
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path infra/deploy.ps1), [ref]$null, [ref]$null)
+          $IsPwsh7 = $PSVersionTable.PSVersion.Major -ge 7
+          $definition = $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Invoke-Http' }, $true)
+          Invoke-Expression $definition[0].Extent.Text
+          $ok = Invoke-Http 'GET' 'https://api.github.com/zen'
+          $missing = Invoke-Http 'GET' 'https://api.github.com/repos/this-owner-does-not-exist-cs361/none'
+          Write-Host "200 check: $($ok.Status), 404 check: $($missing.Status) with $($missing.Content.Length) characters"
+          if ($ok.Status -ne 200 -or $missing.Status -ne 404 -or -not $missing.Content) { throw 'Invoke-Http did not return status and body' }
